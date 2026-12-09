@@ -17,6 +17,7 @@
 package io.vertx.kafka.client.tests;
 
 import io.strimzi.test.container.StrimziKafkaCluster;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.ext.unit.Async;
 import io.vertx.ext.unit.TestContext;
@@ -34,7 +35,9 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -99,13 +102,17 @@ public class TransactionalProducerTest extends KafkaStrimziTestBase {
     });
     consumer.subscribe(Collections.singleton(topicName));
 
-    producer.initTransactions().onComplete(ctx.asyncAssertSuccess());
-    producer.beginTransaction().onComplete(ctx.asyncAssertSuccess());
-    for (int i = 0; i <= numMessages; i++) {
-      final ProducerRecord<String, String> record = createRecord(topicName, i);
-      producer.write(record).onComplete(ctx.asyncAssertSuccess());
-    }
-    producer.commitTransaction().onComplete(ctx.asyncAssertSuccess());
+    producer.initTransactions()
+            .compose(v -> producer.beginTransaction())
+            .compose(v -> {
+              List<Future<Void>> writes = new ArrayList<>(numMessages + 1);
+              for (int i = 0; i <= numMessages; i++) {
+                writes.add(producer.write(createRecord(topicName, i)));
+              }
+              return Future.all(writes);
+            })
+            .compose(v -> producer.commitTransaction())
+            .onComplete(ctx.asyncAssertSuccess());
   }
 
   @Test
@@ -113,19 +120,36 @@ public class TransactionalProducerTest extends KafkaStrimziTestBase {
     final String topicName = "transactionalProduceAbort";
     final Async done = ctx.async();
 
+    producer.initTransactions()
+            .compose(v -> producer.beginTransaction())
+            .compose(v -> producer.write(createRecord(topicName, 0)))
+            .compose(v -> producer.abortTransaction())
+            .compose(v -> {
+              final KafkaReadStream<String, String> consumer = consumer(topicName);
+              consumer.exceptionHandler(ctx::fail);
+              consumer.subscribe(Collections.singleton(topicName));
+              return consumer.poll(Duration.ofSeconds(5));
+            })
+            .onComplete(ctx.asyncAssertSuccess(records -> {
+              ctx.assertTrue(records.isEmpty());
+              done.complete();
+            }));
+  }
+
+  /**
+   * Producer operations are serialized on a single FIFO executor, so they must reach the Kafka producer in the order
+   * the caller invoked them, even when the caller does not chain them. Without this guarantee, a record sent right
+   * after {@link KafkaWriteStream#beginTransaction()} can reach the producer before the transaction has begun.
+   */
+  @Test
+  public void transactionalOperationsArePerformedInCallerOrder(TestContext ctx) {
+    final String topicName = "transactionalProduceOrdering";
+
+    final Async done = ctx.async();
     producer.initTransactions().onComplete(ctx.asyncAssertSuccess());
     producer.beginTransaction().onComplete(ctx.asyncAssertSuccess());
-    final ProducerRecord<String, String> record_0 = createRecord(topicName, 0);
-    producer.write(record_0).onComplete(whenWritten -> {
-      producer.abortTransaction().onComplete(ctx.asyncAssertSuccess());
-      final KafkaReadStream<String, String> consumer = consumer(topicName);
-      consumer.exceptionHandler(ctx::fail);
-      consumer.subscribe(Collections.singleton(topicName));
-      consumer.poll(Duration.ofSeconds(5)).onComplete(records -> {
-        ctx.assertTrue(records.result().isEmpty());
-        done.complete();
-      });
-    });
+    producer.write(createRecord(topicName, 0)).onComplete(ctx.asyncAssertSuccess());
+    producer.commitTransaction().onComplete(ctx.asyncAssertSuccess(v -> done.complete()));
   }
 
   @Test

@@ -221,7 +221,11 @@ public class KafkaWriteStreamImpl<K, V> implements KafkaWriteStream<K, V> {
 
   private <T> Future<T> execute(Callable<T> callable) {
     ContextInternal ctx = vertx.getOrCreateContext();
-    return ctx.future(promise -> {
+    Promise<T> promise = ctx.promise();
+    // The task must be submitted on the calling thread: the worker executor is a FIFO queue, so the order in which
+    // producer operations are submitted to it must match the order in which the caller invoked them. E.g. a record
+    // sent with #send after a call to #beginTransaction must reach the Kafka producer after the transaction began.
+    try {
       workerExec.execute(() -> {
         try {
           T res = callable.call();
@@ -230,7 +234,10 @@ public class KafkaWriteStreamImpl<K, V> implements KafkaWriteStream<K, V> {
           promise.fail(e);
         }
       });
-    });
+    } catch (Throwable t) {
+      promise.tryFail(t);
+    }
+    return promise.future();
   }
 
   @Override
